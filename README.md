@@ -63,3 +63,4 @@ Este projeto foi refatorado para seguir o padrão de arquitetura **MVC (Model-Vi
 - **Análise de Sensibilidade**: Visualização do Tableau, Preços Sombra e Dualidade.
 - **Método Gráfico**: Visualização 2D para problemas com 2 variáveis.
 - **Importação**: Suporte a arquivos de texto no formato TORA.
+# eu-genio
