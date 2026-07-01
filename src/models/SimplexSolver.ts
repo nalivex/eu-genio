@@ -1,26 +1,60 @@
 import { Variable } from './Variable';
 import { SimplexResult } from './SimplexResult';
 
+/**
+ * Tipo de otimização do problema de Programação Linear (PL):
+ * - MAX: maximizar a função objetivo (ex.: lucro)
+ * - MIN: minimizar a função objetivo (ex.: custo)
+ */
 export type OptimizationType = 'MAX' | 'MIN';
+
+/**
+ * Sinal de uma restrição do modelo:
+ * '<=' (restrição de recurso/capacidade),
+ * '>=' (restrição de exigência mínima),
+ * '=' (restrição de igualdade exata)
+ */
 export type ConstraintSign = '<=' | '>=' | '=';
 
+/**
+ * Representa uma restrição do modelo de PL na forma:
+ *   coeffs · x  {sign}  rhs
+ * Ex.: 2x1 + 3x2 <= 100
+ */
 export interface Constraint {
   coeffs: number[];
   sign: ConstraintSign;
   rhs: number;
 }
 
+/**
+ * Snapshot de uma iteração do Método Simplex (usado para exibir
+ * o passo a passo do tableau ao usuário, didaticamente).
+ */
 export interface Iteration {
   id: number;
-  base: string[];
-  zRow: number[];
-  rows: number[][];
-  pivotRow?: number;
-  pivotCol?: number;
-  enteringVar?: string;
-  leavingVar?: string;
+  base: string[];       // nomes das variáveis básicas atuais (uma por linha)
+  zRow: number[];        // linha Z (custos reduzidos) nesta iteração
+  rows: number[][];       // linhas de restrições do tableau nesta iteração
+  pivotRow?: number;     // linha pivô usada para chegar a esta iteração (se houver)
+  pivotCol?: number;     // coluna pivô usada para chegar a esta iteração (se houver)
+  enteringVar?: string;  // variável que entrou na base
+  leavingVar?: string;   // variável que saiu da base
 }
 
+/**
+ * SimplexSolver
+ * ---------------------------------------------------------------------
+ * Classe central do sistema: implementa o Método Simplex (via tableau,
+ * com o Método Big M para tratar variáveis artificiais), além de:
+ *  - Cálculo do problema Dual (Dualidade em PL);
+ *  - Preços-sombra / análise de sensibilidade básica (via linha Z final);
+ *  - Detecção de soluções múltiplas (custo reduzido zero em não-básica);
+ *  - Geração de dados para o gráfico da região viável (caso 2 variáveis);
+ *  - Programação Linear Inteira via Branch and Bound (DFS), com e sem
+ *    montagem da árvore de ramificação para visualização.
+ * ---------------------------------------------------------------------
+ */
 export class SimplexSolver {
   private type: OptimizationType;
   private numVars: number;
@@ -28,13 +62,13 @@ export class SimplexSolver {
   private constraints: Constraint[];
   private variableNames: string[];
 
-  // Internal state for Tableau
-  private tableau: number[][] = [];
-  private basicVars: number[] = []; // Indices of basic variables
-  private nonBasicVars: number[] = []; // Indices of non-basic variables
-  private colHeaders: string[] = [];
-  private iterations: Iteration[] = [];
-  private M = 100000; // Big M value
+  // --- Estado interno do Tableau Simplex ---
+  private tableau: number[][] = [];       // matriz do tableau (restrições + linha Z)
+  private basicVars: number[] = [];       // índice da variável básica de cada linha
+  private nonBasicVars: number[] = [];    // (não utilizado diretamente, mantido p/ referência futura)
+  private colHeaders: string[] = [];      // nomes das colunas: x's, folgas, excessos, artificiais
+  private iterations: Iteration[] = [];   // histórico de iterações para exibição passo a passo
+  private M = 100000; // Valor de "M" grande do Método Big M (penaliza variáveis artificiais)
 
   constructor(
     type: OptimizationType,
@@ -49,19 +83,38 @@ export class SimplexSolver {
     this.constraints = constraints;
   }
 
+  /**
+ * Método principal do algoritmo Simplex.
+ *
+ * Esta função controla todo o processo de resolução do problema
+ * de programação linear.
+ */
   public solve(): SimplexResult {
-    // 1. Convert to Standard Form
+    // 1) Constrói o tableau inicial.
+    // Aqui o problema é convertido para a forma padrão,
+    // adicionando variáveis de folga, excesso e artificiais
+    // quando necessário.
     this.initializeTableau();
 
-    // 2. Solve
+    // Assume inicialmente que o problema será resolvido.
     let status = 'Otimizado';
     try {
+      // 2) Executa as iterações do Método Simplex.
+        // Durante essas iterações o algoritmo escolhe
+        // a variável que entra na base, a que sai da base
+        // e realiza o pivoteamento.
       this.runSimplexIterations();
     } catch (e: any) {
+      // Caso ocorra algum problema (ex.: solução inviável,
+        // ilimitada ou número máximo de iterações),
+        // o status recebe a mensagem do erro.
       status = e.message;
     }
 
-    // Check for Infeasibility (Artificial Variables in Basis > 0)
+    // Verificação de Inviabilidade: se após otimizar ainda existe
+    // variável artificial positiva na base, significa que o Big M
+    // não conseguiu "expulsar" essa variável artificial — logo o
+    // problema original (sem artificiais) não tem solução viável.
     if (status === 'Otimizado') {
       const artificialIndices = this.colHeaders
         .map((h, i) => h.startsWith('A') ? i : -1)
@@ -83,35 +136,42 @@ export class SimplexSolver {
       }
     }
 
-    // 3. Extract Results
+    // 3) Obtém o valor ótimo da função objetivo, os valores das
+    // variáveis de decisão na solução ótima, e os preços-sombra
+    // (sensibilidade em relação ao RHS de cada restrição).
     const zValue = this.getZValue();
     const variables = this.getVariableValues();
     const shadowPrices = this.getShadowPrices();
 
-    // Check for Multiple Solutions
+    // Verificação de Múltiplas Soluções Ótimas (Análise de Sensibilidade):
+    // se alguma variável não-básica tem custo reduzido (linha Z) igual
+    // a zero, existe pelo menos uma solução ótima alternativa — a
+    // função objetivo é "paralela" a uma aresta da região viável.
     let multipleSolutions = false;
     let alternativeSolutions: Variable[][] | undefined = undefined;
 
     if (status === 'Otimizado') {
       const zRow = this.tableau[this.tableau.length - 1];
-      // Check non-basic variables with 0 reduced cost
+      // Verifica variáveis não-básicas com custo reduzido igual a zero
       const nonBasicZeroReducedCost = this.colHeaders.map((header, colIdx) => {
-        // Skip basic variables
+        // Ignora variáveis que já estão na base
         if (this.basicVars.includes(colIdx)) return -1;
-        // Skip RHS
+        // Ignora a coluna do RHS
         if (colIdx === this.tableau[0].length - 1) return -1;
-        // Check reduced cost (tolerance 1e-5)
+        // Verifica custo reduzido (tolerância 1e-5)
         if (Math.abs(zRow[colIdx]) < 1e-5) return colIdx;
         return -1;
       }).filter(idx => idx !== -1);
 
       if (nonBasicZeroReducedCost.length > 0) {
         multipleSolutions = true;
-        // Calculate alternative solution by pivoting on the first candidate
+        // Calcula uma solução alternativa: clona o solver no estado
+        // final e faz um pivoteamento extra trazendo essa variável
+        // "empatada" para a base, obtendo outro vértice ótimo (mesmo Z).
         try {
           const altSolver = this.clone();
           const enteringCol = nonBasicZeroReducedCost[0];
-          // Find leaving row
+          // Teste da razão mínima para achar a linha que sai da base
           let leavingRow = -1;
           let minRatio = Infinity;
           for (let i = 0; i < altSolver.tableau.length - 1; i++) {
@@ -144,12 +204,20 @@ export class SimplexSolver {
       iterations: this.iterations,
       colHeaders: [...this.colHeaders],
       isMock: false,
+      // Só gera dados para o gráfico 2D quando o modelo tem exatamente
+      // 2 variáveis de decisão (região viável e reta objetivo plotáveis)
       graphData: this.numVars === 2 ? this.getGraphData() : null,
       multipleSolutions,
       alternativeSolutions
     };
   }
 
+  /**
+   * Cria uma cópia independente do solver, preservando o estado atual
+   * do tableau e da base. Usado para "ramificar" a partir de um ponto
+   * ótimo já calculado (ex.: ao buscar soluções alternativas) sem
+   * afetar o solver original.
+   */
   private clone(): SimplexSolver {
     const newSolver = new SimplexSolver(this.type, [...this.variableNames], [...this.originalObjective], this.constraints.map(c => ({ ...c, coeffs: [...c.coeffs] })));
     newSolver.tableau = this.tableau.map(row => [...row]);
@@ -159,12 +227,24 @@ export class SimplexSolver {
     return newSolver;
   }
 
+  /**
+   * Monta o tableau inicial do Simplex, convertendo o problema para a
+   * "forma padrão" (Ax = b, x >= 0):
+   *  - Restrições '<=' recebem variável de folga (S) com coeficiente +1;
+   *  - Restrições '>=' recebem variável de excesso (E, coef. -1) e uma
+   *    variável artificial (A, coef. +1) para garantir base inicial viável;
+   *  - Restrições '=' recebem apenas variável artificial (A).
+   * Se o problema é de MIN, internamente é convertido para MAX(-Z),
+   * já que o algoritmo Simplex aqui está implementado para maximização.
+   * Variáveis artificiais são penalizadas na linha Z pelo Método Big M
+   * (coeficiente M), forçando-as a sair da base durante as iterações.
+   */
   private initializeTableau() {
-    // Standard Form Construction
-    // Maximize Z = c*x
-    // s.t. A*x = b, x >= 0
+    // Forma Padrão
+    // Maximizar Z = c*x
+    // sujeito a A*x = b, x >= 0
 
-    // If MIN, convert to MAX: Min Z <=> Max -Z
+    // Se for MIN, converte para MAX: Min Z <=> Max -Z
     const objCoeffs = this.type === 'MIN'
       ? this.originalObjective.map(c => -c)
       : [...this.originalObjective];
@@ -173,76 +253,82 @@ export class SimplexSolver {
     let numSurplus = 0;
     let numArtificial = 0;
 
-    // Count extra variables needed
+    // Conta quantas variáveis extras (folga/excesso/artificial) são
+    // necessárias, de acordo com o sinal de cada restrição
     this.constraints.forEach(c => {
       if (c.sign === '<=') numSlack++;
       else if (c.sign === '>=') { numSurplus++; numArtificial++; }
       else if (c.sign === '=') numArtificial++;
     });
 
-    const totalCols = this.numVars + numSlack + numSurplus + numArtificial + 1; // +1 for RHS
+    const totalCols = this.numVars + numSlack + numSurplus + numArtificial + 1; // +1 para o RHS
 
     this.colHeaders = [...this.variableNames];
 
-    // Add Slack/Surplus/Artificial names
+    // Nomeia as colunas de Folga (S), Excesso (E) e Artificial (A)
     let sCount = 1, aCount = 1;
     for (let i = 0; i < numSlack; i++) this.colHeaders.push(`S${sCount++}`);
-    for (let i = 0; i < numSurplus; i++) this.colHeaders.push(`E${sCount++}`); // E for Excess/Surplus
+    for (let i = 0; i < numSurplus; i++) this.colHeaders.push(`E${sCount++}`); // E = Excesso ("Excess"/Surplus)
     for (let i = 0; i < numArtificial; i++) this.colHeaders.push(`A${aCount++}`);
 
-    // Initialize matrix with zeros
-    const numRows = this.constraints.length + 1; // + Z row
+    // Inicializa a matriz do tableau com zeros
+    // (linhas = restrições + 1 linha extra para a função objetivo Z)
+    const numRows = this.constraints.length + 1; // + linha Z
     this.tableau = Array(numRows).fill(0).map(() => Array(totalCols).fill(0));
     this.basicVars = Array(this.constraints.length).fill(-1);
 
     let colIdx = this.numVars;
     let artificialIndices: number[] = [];
 
-    // Fill constraints
+    // Preenche cada linha de restrição
     this.constraints.forEach((c, rIdx) => {
-      // Decision variables
+      // Coeficientes das variáveis de decisão originais
       for (let j = 0; j < this.numVars; j++) {
         this.tableau[rIdx][j] = c.coeffs[j];
       }
 
-      // RHS
+      // Lado direito (RHS / recurso disponível da restrição)
       this.tableau[rIdx][totalCols - 1] = c.rhs;
 
-      // Slack / Surplus / Artificial
+      // Adiciona a(s) variável(is) auxiliar(es) conforme o sinal da restrição
       if (c.sign === '<=') {
-        this.tableau[rIdx][colIdx] = 1; // Slack
+        this.tableau[rIdx][colIdx] = 1; // Folga entra na base inicial (viável de imediato)
         this.basicVars[rIdx] = colIdx;
         colIdx++;
       } else if (c.sign === '>=') {
-        this.tableau[rIdx][colIdx] = -1; // Surplus
+        this.tableau[rIdx][colIdx] = -1; // Excesso (subtrai o que passou do mínimo exigido)
         colIdx++;
-        this.tableau[rIdx][colIdx] = 1; // Artificial
+        this.tableau[rIdx][colIdx] = 1; // Artificial entra na base (pois excesso sozinho não serve de base viável)
         this.basicVars[rIdx] = colIdx;
         artificialIndices.push(colIdx);
         colIdx++;
       } else if (c.sign === '=') {
-        this.tableau[rIdx][colIdx] = 1; // Artificial
+        this.tableau[rIdx][colIdx] = 1; // Artificial é a única forma de ter base viável em igualdade
         this.basicVars[rIdx] = colIdx;
         artificialIndices.push(colIdx);
         colIdx++;
       }
     });
 
-    // Fill Z Row (Last Row)
+    // Preenche a Linha Z (última linha)
     // Z - c1x1 - c2x2 ... = 0
-    // So coefficients are -c
+    // Por isso os coeficientes entram com sinal negativo
     for (let j = 0; j < this.numVars; j++) {
       this.tableau[numRows - 1][j] = -objCoeffs[j];
     }
 
-    // Big M Method for Artificial Variables
+    // Método Big M para as variáveis artificiais:
+    // Penaliza fortemente qualquer variável artificial na função
+    // objetivo (coeficiente +M), para que o Simplex tenha incentivo
+    // máximo a "expulsá-las" da base o quanto antes.
     if (artificialIndices.length > 0) {
       artificialIndices.forEach(aIdx => {
-        // Add M to Z-row for artificial variable column
-        // Max Z = cx - M*A  => Z - cx + M*A = 0. So coeff is +M.
+        // Adiciona M na linha Z na coluna da variável artificial
+        // Max Z = cx - M*A  => Z - cx + M*A = 0. Logo o coeficiente é +M.
         this.tableau[numRows - 1][aIdx] = this.M;
 
-        // Eliminate M from basic columns
+        // Elimina o M da linha Z nas colunas onde a artificial é básica
+        // (mantém a forma canônica do tableau: coluna básica = vetor unitário)
         const rowIdx = this.basicVars.indexOf(aIdx);
         if (rowIdx !== -1) {
           const pivotRow = this.tableau[rowIdx];
@@ -254,21 +340,31 @@ export class SimplexSolver {
       });
     }
 
+    // Registra o tableau inicial (iteração 0) para exibição passo a passo
     this.recordIteration();
   }
 
+  /**
+   * Núcleo do Método Simplex: repete o ciclo
+   *  1) Teste de otimalidade (existe coluna com custo reduzido negativo na linha Z?)
+   *  2) Teste da razão mínima (qual linha sai da base, sem violar viabilidade?)
+   *  3) Pivoteamento (atualiza o tableau trazendo a nova variável para a base)
+   * até não haver mais melhoria possível (solução ótima) ou detectar
+   * problema ilimitado / não convergência.
+   */
   private runSimplexIterations() {
     const maxIterations = 100;
     let iterCount = 0;
 
     while (iterCount < maxIterations) {
-      // 1. Check Optimality
+      // 1. Teste de Otimalidade: procura o coeficiente mais negativo
+      // na linha Z. Se não houver nenhum negativo, a solução é ótima.
       const zRow = this.tableau[this.tableau.length - 1];
       let enteringCol = -1;
-      let minVal = -1e-9; // Tolerance
+      let minVal = -1e-9; // Tolerância numérica
 
-      // Find most negative coefficient
-      for (let j = 0; j < zRow.length - 1; j++) { // Exclude RHS
+      // Encontra o coeficiente mais negativo (variável que mais melhora Z ao entrar na base)
+      for (let j = 0; j < zRow.length - 1; j++) { // Exclui o RHS
         if (zRow[j] < minVal) {
           minVal = zRow[j];
           enteringCol = j;
@@ -276,14 +372,15 @@ export class SimplexSolver {
       }
 
       if (enteringCol === -1) {
-        break; // Optimal
+        break; // Nenhum custo reduzido negativo → solução ótima alcançada
       }
 
-      // 2. Ratio Test (Find Leaving Variable)
+      // 2. Teste da Razão Mínima (define a Variável que Sai da base)
+      // Garante que a nova solução básica continue viável (x >= 0)
       let leavingRow = -1;
       let minRatio = Infinity;
 
-      for (let i = 0; i < this.tableau.length - 1; i++) { // Exclude Z row
+      for (let i = 0; i < this.tableau.length - 1; i++) { // Exclui a linha Z
         const rhs = this.tableau[i][this.tableau[0].length - 1];
         const coeff = this.tableau[i][enteringCol];
 
@@ -297,15 +394,18 @@ export class SimplexSolver {
       }
 
       if (leavingRow === -1) {
+        // Nenhuma linha limita o crescimento da variável entrante:
+        // a função objetivo cresce indefinidamente → problema ilimitado
         throw new Error("Solução Ilimitada");
       }
 
-      // 3. Pivot
+      // 3. Pivoteamento: recalcula todo o tableau em torno do elemento pivô
       this.pivot(leavingRow, enteringCol);
 
-      // Update Basic Vars
+      // Atualiza qual variável passa a ser básica nesta linha
       this.basicVars[leavingRow] = enteringCol;
 
+      // Guarda o snapshot desta iteração para exibição do passo a passo
       this.recordIteration(enteringCol, leavingRow);
       iterCount++;
     }
@@ -315,18 +415,24 @@ export class SimplexSolver {
     }
   }
 
+  /**
+   * Operação de pivoteamento do Simplex (eliminação de Gauss-Jordan
+   * em torno do elemento pivô): normaliza a linha pivô (divide pelo
+   * elemento pivô, tornando-o 1) e zera a coluna pivô em todas as
+   * outras linhas (inclusive a linha Z), mantendo o tableau na forma canônica.
+   */
   private pivot(pivotRowIdx: number, pivotColIdx: number) {
     const numRows = this.tableau.length;
     const numCols = this.tableau[0].length;
 
     const pivotElement = this.tableau[pivotRowIdx][pivotColIdx];
 
-    // Normalize pivot row
+    // Normaliza a linha pivô (elemento pivô passa a valer 1)
     for (let j = 0; j < numCols; j++) {
       this.tableau[pivotRowIdx][j] /= pivotElement;
     }
 
-    // Eliminate other rows
+    // Elimina a coluna pivô nas demais linhas (inclusive linha Z)
     for (let i = 0; i < numRows; i++) {
       if (i !== pivotRowIdx) {
         const factor = this.tableau[i][pivotColIdx];
@@ -337,6 +443,11 @@ export class SimplexSolver {
     }
   }
 
+  /**
+   * Registra um "retrato" (snapshot) do tableau no momento atual,
+   * usado somente para fins de exibição didática do passo a passo
+   * do Simplex na interface (não afeta o cálculo).
+   */
   private recordIteration(enteringCol?: number, leavingRow?: number) {
     const zRow = [...this.tableau[this.tableau.length - 1]];
     const rows = this.tableau.slice(0, this.tableau.length - 1).map(row => [...row]);
@@ -356,11 +467,21 @@ export class SimplexSolver {
     });
   }
 
+  /**
+   * Extrai o valor ótimo de Z do tableau final. Como problemas de MIN
+   * foram internamente resolvidos como Max(-Z), o sinal é invertido
+   * de volta antes de retornar ao usuário.
+   */
   private getZValue(): number {
     let z = this.tableau[this.tableau.length - 1][this.tableau[0].length - 1];
     return this.type === 'MIN' ? -z : z;
   }
 
+  /**
+   * Lê, para cada variável de decisão original, o valor que ela assume
+   * na solução ótima: se a variável está na base, seu valor é o RHS da
+   * linha correspondente; se está fora da base (não-básica), vale 0.
+   */
   private getVariableValues(): Variable[] {
     const values = this.variableNames.map((name, i) => {
       const rowIdx = this.basicVars.indexOf(i);
@@ -377,6 +498,14 @@ export class SimplexSolver {
     return values;
   }
 
+  /**
+   * Análise de Sensibilidade — Preços-Sombra (Shadow Prices):
+   * indicam o quanto o valor ótimo de Z mudaria se o RHS (recurso
+   * disponível) de cada restrição fosse aumentado em uma unidade.
+   * São lidos diretamente da linha Z final, na coluna da variável
+   * de folga/excesso associada a cada restrição (interpretação
+   * clássica da dualidade: preço-sombra = valor da variável dual).
+   */
   private getShadowPrices(): number[] {
     const shadowPrices: number[] = [];
     let colIdx = this.numVars;
@@ -389,7 +518,7 @@ export class SimplexSolver {
       } else if (c.sign === '>=') {
         let val = this.tableau[this.tableau.length - 1][colIdx];
         shadowPrices.push(this.type === 'MIN' ? -val : -val);
-        colIdx += 2;
+        colIdx += 2; // pula tanto a coluna de excesso quanto a artificial
       } else {
         let val = this.tableau[this.tableau.length - 1][colIdx];
         shadowPrices.push(this.type === 'MIN' ? -val : val);
@@ -400,6 +529,16 @@ export class SimplexSolver {
     return shadowPrices;
   }
 
+  /**
+   * Monta os dados necessários para desenhar graficamente o problema
+   * (método gráfico da PL), disponível apenas quando há exatamente
+   * 2 variáveis de decisão:
+   *  - retas de cada restrição (incluindo x>=0 e y>=0);
+   *  - vértices da região viável (interseções de retas que satisfazem
+   *    todas as restrições simultaneamente);
+   *  - a reta da função objetivo passando pelo ponto ótimo;
+   *  - o próprio ponto ótimo encontrado pelo Simplex.
+   */
   private getGraphData() {
     if (this.numVars !== 2) return null;
 
@@ -413,18 +552,22 @@ export class SimplexSolver {
         color: this.getConstraintColor(i),
         equation: `${c.coeffs[0]}x + ${c.coeffs[1]}y ${c.sign} ${c.rhs}`
       })),
+      // Restrições implícitas de não-negatividade (x >= 0 e y >= 0)
       { a: 1, b: 0, rhs: 0, sign: '>=' as ConstraintSign, name: 'x >= 0', color: '#cbd5e1', equation: 'x >= 0' },
       { a: 0, b: 1, rhs: 0, sign: '>=' as ConstraintSign, name: 'y >= 0', color: '#cbd5e1', equation: 'y >= 0' }
     ];
 
     const points: { x: number, y: number }[] = [];
 
+    // Calcula todas as interseções par a par entre as retas e mantém
+    // apenas as que são pontos viáveis (satisfazem todas as restrições)
+    // — esses são os vértices da região viável (candidatos a ótimo)
     for (let i = 0; i < lines.length; i++) {
       for (let j = i + 1; j < lines.length; j++) {
         const l1 = lines[i];
         const l2 = lines[j];
         const det = l1.a * l2.b - l1.b * l2.a;
-        if (Math.abs(det) < 1e-10) continue;
+        if (Math.abs(det) < 1e-10) continue; // retas paralelas, sem interseção única
         const x = (l1.rhs * l2.b - l1.b * l2.rhs) / det;
         const y = (l1.a * l2.rhs - l1.rhs * l2.a) / det;
         if (this.isFeasible(x, y)) {
@@ -435,6 +578,8 @@ export class SimplexSolver {
       }
     }
 
+    // Ordena os vértices da região viável em sentido angular (a partir
+    // do centroide), para que o polígono desenhado saia sem "cruzamentos"
     if (points.length > 0) {
       const cx = points.reduce((s, p) => s + p.x, 0) / points.length;
       const cy = points.reduce((s, p) => s + p.y, 0) / points.length;
@@ -448,12 +593,16 @@ export class SimplexSolver {
       value: this.getZValue()
     };
 
+    // Define um limite de escala para o gráfico com base nos pontos
+    // encontrados e no ponto ótimo, garantindo boa visualização
     const maxX = points.length > 0 ? Math.max(...points.map(p => p.x)) : 0;
     const maxY = points.length > 0 ? Math.max(...points.map(p => p.y)) : 0;
     const limitX = Math.max(maxX, optimalPoint.x, 10) * 1.5;
     const limitY = Math.max(maxY, optimalPoint.y, 10) * 1.5;
     const limit = Math.max(limitX, limitY);
 
+    // Gera os segmentos de reta de cada restrição, recortados dentro
+    // dos limites do gráfico, para exibição visual
     const constraintLines = this.constraints.map((c, i) => {
       const a = c.coeffs[0];
       const b = c.coeffs[1];
@@ -480,6 +629,8 @@ export class SimplexSolver {
       };
     });
 
+    // Gera a reta da função objetivo passando pelo valor ótimo de Z,
+    // para mostrar visualmente onde ela "toca" a região viável
     const zVal = this.getZValue();
     const c1 = this.originalObjective[0];
     const c2 = this.originalObjective[1];
@@ -513,6 +664,11 @@ export class SimplexSolver {
     };
   }
 
+  /**
+   * Verifica se o ponto (x, y) satisfaz todas as restrições do modelo
+   * (incluindo x >= 0, y >= 0), usado para filtrar quais interseções
+   * de retas são de fato vértices da região viável.
+   */
   private isFeasible(x: number, y: number): boolean {
     const tol = 1e-5;
     if (x < -tol || y < -tol) return false;
@@ -525,18 +681,34 @@ export class SimplexSolver {
     });
   }
 
+  /** Cor fixa por índice de restrição, apenas para diferenciação visual no gráfico. */
   private getConstraintColor(index: number): string {
     const colors = ['#ef4444', '#3b82f6', '#f59e0b', '#8b5cf6', '#ec4899', '#06b6d4'];
     return colors[index % colors.length];
   }
 
-  // --- DUAL PROBLEM ---
+  // =======================================================================
+  // --- PROBLEMA DUAL ---
+  // Todo problema de PL (Primal) possui um problema Dual associado.
+  // A Dualidade é usada para: obter os preços-sombra de forma alternativa,
+  // interpretar economicamente as restrições, e verificar otimalidade
+  // (Teorema da Dualidade Forte: Z_primal* = Z_dual* no ótimo).
+  // Regras de conversão Primal -> Dual implementadas abaixo:
+  //  - Restrições do primal viram variáveis do dual (uma para cada);
+  //  - Variáveis do primal viram restrições do dual (uma para cada);
+  //  - RHS do primal vira coeficientes da função objetivo do dual;
+  //  - Coeficientes da função objetivo do primal viram RHS do dual;
+  //  - A matriz de coeficientes é transposta.
+  // =======================================================================
   public getDual(): any {
     const dualType = this.type === 'MAX' ? 'MIN' : 'MAX';
     const numDualVars = this.constraints.length;
     const numDualConstraints = this.numVars;
 
-    // Dual Variables (y1, y2...)
+    // Variáveis Duais (y1, y2, ...), uma por restrição do primal.
+    // O sinal (>= 0, <= 0, Livre) depende da combinação entre o tipo
+    // do primal (MAX/MIN) e o sinal da restrição original, seguindo
+    // as regras clássicas de construção do dual.
     const dualVariables = this.constraints.map((c, i) => {
       let sign = '>= 0';
       if (this.type === 'MAX') {
@@ -551,15 +723,15 @@ export class SimplexSolver {
       return { name: `y${i + 1}`, sign };
     });
 
-    // Dual Constraints
-    // Transpose A
+    // Restrições Duais: obtidas transpondo a matriz de coeficientes A
+    // do primal (uma restrição dual para cada variável primal)
     const dualConstraints = [];
     for (let j = 0; j < this.numVars; j++) {
       const coeffs = [];
       for (let i = 0; i < this.constraints.length; i++) {
         coeffs.push(this.constraints[i].coeffs[j]);
       }
-      // RHS is Primal Objective Coeff
+      // O RHS da restrição dual é o coeficiente da variável no objetivo primal
       const rhs = this.originalObjective[j];
 
       const sign = this.type === 'MAX' ? '>=' : '<=';
@@ -571,13 +743,23 @@ export class SimplexSolver {
       type: dualType,
       variables: dualVariables,
       constraints: dualConstraints,
-      objective: this.constraints.map(c => c.rhs) // Dual Obj Coeffs are Primal RHS
+      // Os coeficientes da função objetivo dual são os RHS's do primal
+      objective: this.constraints.map(c => c.rhs)
     };
   }
 
-  // --- INTEGER SOLUTION (Branch and Bound - DFS & Most Fractional) ---
+  // =======================================================================
+  // --- PROGRAMAÇÃO LINEAR INTEIRA (Branch and Bound) ---
+  // Resolve variantes do problema onde as variáveis de decisão precisam
+  // ser inteiras. Estratégia: Branch and Bound com busca em profundidade
+  // (DFS, pilha LIFO) e regra de ramificação pela "Variável Mais
+  // Fracionária" (a mais próxima de 0.5 de distância do inteiro mais
+  // próximo). A cada nó, resolve-se a relaxação linear (Simplex comum);
+  // se a solução já é inteira, é candidata a melhor solução; senão,
+  // ramifica-se em dois subproblemas (piso e teto da variável fracionária).
+  // =======================================================================
   public solveInteger(): SimplexResult | null {
-    // Stack for DFS (LIFO)
+    // Pilha para DFS (Last-In-First-Out)
     const stack: { constraints: Constraint[], zBound: number }[] = [];
     stack.push({ constraints: this.constraints, zBound: Infinity });
 
@@ -588,32 +770,33 @@ export class SimplexSolver {
 
     while (stack.length > 0 && iter < maxIterations) {
       iter++;
-      const current = stack.pop()!; // DFS: Pop from end
+      const current = stack.pop()!; // DFS: retira do topo da pilha
 
-      // Solve relaxed problem
+      // Resolve a relaxação linear do subproblema atual (sem exigir inteiros)
       const solver = new SimplexSolver(this.type, this.variableNames, this.originalObjective, current.constraints);
       let result;
       try {
         result = solver.solve();
       } catch (e) {
-        continue; // Infeasible
+        continue; // Nó inviável: descarta este ramo
       }
 
       if (result.status !== 'Otimizado') continue;
 
-      // Pruning (Bounding)
+      // Poda por Limitante (Bounding): se este nó já não pode superar
+      // a melhor solução inteira encontrada até agora, é descartado
+      // sem necessidade de explorar seus filhos
       if (this.type === 'MAX' && result.zValue <= bestIntegerZ) continue;
       if (this.type === 'MIN' && result.zValue >= bestIntegerZ) continue;
 
-      // Check Integer Feasibility
+      // Verifica se a solução da relaxação já é inteira em todas as variáveis
       const nonIntegerVars = result.variables.filter(v => {
         const val = v.value || 0;
         return Math.abs(val - Math.round(val)) > 1e-5;
       });
 
       if (nonIntegerVars.length === 0) {
-        // Integer Solution Found
-        // Update Best Known
+        // Solução Inteira encontrada: atualiza a melhor conhecida, se for melhor
         if (this.type === 'MAX' && result.zValue > bestIntegerZ) {
           bestIntegerZ = result.zValue;
           bestIntegerSolution = result;
@@ -622,8 +805,8 @@ export class SimplexSolver {
           bestIntegerSolution = result;
         }
       } else {
-        // Branching
-        // Rule: Most Fractional Variable (closest to 0.5)
+        // Ramificação (Branching)
+        // Regra: Variável Mais Fracionária (mais próxima de 0.5)
         let branchVar = nonIntegerVars[0];
         let maxFrac = -1;
 
@@ -641,8 +824,8 @@ export class SimplexSolver {
         const floorVal = Math.floor(val);
         const ceilVal = Math.ceil(val);
 
-        // Create branches
-        // Branch 1: x <= floor
+        // Cria os dois subproblemas (ramos) filhos
+        // Ramo 1: x <= piso(val)  → elimina a parte fracionária "acima"
         const c1: Constraint = {
           coeffs: Array(this.numVars).fill(0),
           sign: '<=',
@@ -650,7 +833,7 @@ export class SimplexSolver {
         };
         c1.coeffs[varIndex] = 1;
 
-        // Branch 2: x >= ceil
+        // Ramo 2: x >= teto(val) → elimina a parte fracionária "abaixo"
         const c2: Constraint = {
           coeffs: Array(this.numVars).fill(0),
           sign: '>=',
@@ -663,7 +846,8 @@ export class SimplexSolver {
       }
     }
 
-    // If we have a graph (2 vars), we should add the integer point to it for visualization
+    // Quando há gráfico 2D disponível, adiciona também o ponto ótimo
+    // inteiro encontrado, para comparação visual com o ótimo contínuo
     if (bestIntegerSolution && bestIntegerSolution.graphData && this.numVars === 2) {
       const intVars = bestIntegerSolution.variables;
       bestIntegerSolution.graphData.integerOptimalPoint = {
@@ -676,7 +860,13 @@ export class SimplexSolver {
     return bestIntegerSolution;
   }
 
-  // --- BRANCH AND BOUND WITH TREE ---
+  // =======================================================================
+  // --- BRANCH AND BOUND COM ÁRVORE DE RAMIFICAÇÃO ---
+  // Mesma lógica de solveInteger(), porém também monta e retorna a
+  // árvore completa de nós explorados (com status: inteiro, podado,
+  // inviável ou ramificado) para fins de visualização didática do
+  // processo de Branch and Bound passo a passo.
+  // =======================================================================
   public solveIntegerWithTree(): { result: SimplexResult | null; nodes: import('./SimplexResult').BranchNode[] } {
     const nodes: import('./SimplexResult').BranchNode[] = [];
     let nodeId = 0;
@@ -696,12 +886,13 @@ export class SimplexSolver {
 
     let bestResult: SimplexResult | null = null;
     let bestZ = this.type === 'MAX' ? -Infinity : Infinity;
-    const MAX_NODES = 200;
+    const MAX_NODES = 200; // limite de segurança para não estourar memória/tempo
 
     while (stack.length > 0 && nodes.length < MAX_NODES) {
       const current = stack.pop()!;
       const id = nodeId++;
 
+      // Resolve a relaxação linear deste nó da árvore
       const solver = new SimplexSolver(
         this.type, this.variableNames, this.originalObjective, current.constraints
       );
@@ -709,6 +900,7 @@ export class SimplexSolver {
       try {
         result = solver.solve();
       } catch {
+        // Nó inviável: registrado na árvore, mas sem filhos
         nodes.push({ id, parentId: current.parentId, depth: current.depth, branchVar: current.branchVar, branchDir: current.branchDir, branchVal: current.branchVal, status: 'infeasible' });
         continue;
       }
@@ -718,6 +910,7 @@ export class SimplexSolver {
         continue;
       }
 
+      // Poda: nó pior que a melhor solução inteira já encontrada
       const isBetter = this.type === 'MAX' ? result.zValue > bestZ : result.zValue < bestZ;
       if (!isBetter && bestResult !== null) {
         nodes.push({ id, parentId: current.parentId, depth: current.depth, branchVar: current.branchVar, branchDir: current.branchDir, branchVal: current.branchVal, status: 'pruned', zValue: result.zValue });
@@ -729,12 +922,15 @@ export class SimplexSolver {
       const nodeVarValues = result.variables.map(v => ({ name: v.name, value: v.value ?? 0 }));
 
       if (fracVars.length === 0) {
+        // Nó com solução inteira: atualiza a melhor solução global
         bestZ = result.zValue;
         bestResult = result;
         nodes.push({ id, parentId: current.parentId, depth: current.depth, branchVar: current.branchVar, branchDir: current.branchDir, branchVal: current.branchVal, status: 'integer', zValue: result.zValue, varValues: nodeVarValues });
       } else {
+        // Nó ramificado: registra e cria os dois filhos (piso/teto)
         nodes.push({ id, parentId: current.parentId, depth: current.depth, branchVar: current.branchVar, branchDir: current.branchDir, branchVal: current.branchVal, status: 'branched', zValue: result.zValue, varValues: nodeVarValues });
 
+        // Escolhe a variável mais fracionária para ramificar
         let pick = fracVars[0];
         fracVars.forEach(v => {
           const f = Math.abs((v.value ?? 0) - Math.round(v.value ?? 0));
@@ -756,6 +952,7 @@ export class SimplexSolver {
       }
     }
 
+    // Marca também o ponto ótimo inteiro no gráfico, quando aplicável (2 variáveis)
     if (bestResult?.graphData && this.numVars === 2) {
       bestResult.graphData.integerOptimalPoint = {
         x: bestResult.variables[0]?.value ?? 0,
